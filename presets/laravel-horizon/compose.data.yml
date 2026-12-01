@@ -1,0 +1,48 @@
+name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}-data
+
+services:
+    postgres:
+        image: ${POSTGRES_IMAGE:-postgres:16-alpine}
+        restart: unless-stopped
+        environment:
+            POSTGRES_DB: ${DB_DATABASE:?DB_DATABASE is required}
+            POSTGRES_USER: ${DB_USERNAME:?DB_USERNAME is required}
+            POSTGRES_PASSWORD: ${DB_PASSWORD:?DB_PASSWORD is required}
+        volumes:
+            - postgres_data:/var/lib/postgresql/data
+        networks:
+            - internal
+        healthcheck:
+            test:
+                - CMD-SHELL
+                - pg_isready -U "$$POSTGRES_USER" -d "$$POSTGRES_DB"
+            interval: 5s
+            timeout: 5s
+            retries: 5
+
+    redis:
+        image: ${REDIS_IMAGE:-redis:7-alpine}
+        restart: unless-stopped
+        command: redis-server --appendonly yes
+        volumes:
+            - redis_data:/data
+        networks:
+            - internal
+        healthcheck:
+            test: ["CMD", "redis-cli", "ping"]
+            interval: 5s
+            timeout: 5s
+            retries: 5
+
+networks:
+    internal:
+        external: true
+        name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}_internal
+
+volumes:
+    postgres_data:
+        external: true
+        name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}_postgres_data
+    redis_data:
+        external: true
+        name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}_redis_data

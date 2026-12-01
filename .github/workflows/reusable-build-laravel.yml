@@ -1,0 +1,337 @@
+name: Reusable Build & Verify Laravel Container Images
+
+on:
+    workflow_call:
+        inputs:
+            bake_file:
+                description: 'Path to docker-bake.hcl'
+                type: string
+                default: 'docker-bake.hcl'
+            cache_scope_prefix:
+                description: 'Prefix for GitHub Actions Docker Buildx cache scopes'
+                type: string
+                required: true
+            artifact_name_prefix:
+                description: 'Prefix for the uploaded release.env artifact'
+                type: string
+                required: true
+            enable_background:
+                description: 'Enable background profile (Horizon + scheduler) in release.env'
+                type: boolean
+                default: true
+            queue_connection_var:
+                description: 'Manifest variable name for queue connection'
+                type: string
+                default: 'RELEASE_QUEUE_CONNECTION'
+            check_horizon:
+                description: 'Validate Horizon package, config, provider, and dist assets'
+                type: boolean
+                default: true
+            check_mjml:
+                description: 'Validate Node.js and MJML runtime inside PHP image'
+                type: boolean
+                default: false
+            required_php_extensions:
+                description: 'Comma-separated PHP extensions required in the PHP image'
+                type: string
+                default: 'redis,pcntl,posix,bcmath,pdo_pgsql,pgsql,intl,zip,gd,exif'
+        outputs:
+            artifact_name:
+                description: 'Name of the uploaded verified release manifest artifact'
+                value: ${{ jobs.build.outputs.artifact_name }}
+            php_image:
+                description: 'Immutable @sha256 PHP image reference'
+                value: ${{ jobs.build.outputs.php_image }}
+            webserver_image:
+                description: 'Immutable @sha256 Nginx image reference'
+                value: ${{ jobs.build.outputs.webserver_image }}
+
+permissions:
+    contents: read
+    packages: write
+
+jobs:
+    build:
+        name: Build and publish application images
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+
+        permissions:
+            contents: read
+            packages: write
+
+        outputs:
+            artifact_name: ${{ steps.manifest.outputs.artifact_name }}
+            php_image: ${{ steps.digests.outputs.php_image }}
+            webserver_image: ${{ steps.digests.outputs.webserver_image }}
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+
+            - name: Prepare image metadata
+              shell: bash
+              run: |
+                  echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+                  echo "IMAGE_VERSION=sha-${GITHUB_SHA}" >> "$GITHUB_ENV"
+
+            - name: Set up Docker Buildx
+              uses: docker/setup-buildx-action@v4
+
+            - name: Authenticate with GHCR
+              uses: docker/login-action@v4
+              with:
+                  registry: ghcr.io
+                  username: ${{ github.actor }}
+                  password: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Build and publish images
+              uses: docker/bake-action@v7
+              with:
+                  source: .
+                  files: ${{ inputs.bake_file }}
+                  push: true
+                  set: |
+                      *.labels.org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+                      *.labels.org.opencontainers.image.revision=${{ github.sha }}
+                      *.attest=type=provenance,mode=min
+                      *.attest=type=sbom
+                      php.cache-from=type=gha,scope=${{ inputs.cache_scope_prefix }}-php
+                      php.cache-to=type=gha,scope=${{ inputs.cache_scope_prefix }}-php,mode=max
+                      webserver.cache-from=type=gha,scope=${{ inputs.cache_scope_prefix }}-webserver
+                      webserver.cache-to=type=gha,scope=${{ inputs.cache_scope_prefix }}-webserver,mode=max
+
+            - name: Resolve published image digests
+              id: digests
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  for target in php webserver; do
+                    image="${IMAGE_PREFIX}-${target}:${IMAGE_VERSION}"
+
+                    docker pull "$image"
+
+                    reference=$(docker image inspect "$image" \
+                      --format '{{index .RepoDigests 0}}')
+
+                    if [[ ! "$reference" =~ @sha256:[a-f0-9]{64}$ ]]; then
+                      echo "Invalid image digest: $reference"
+                      exit 1
+                    fi
+
+                    revision=$(docker image inspect "$reference" \
+                      --format '{{index .Config.Labels "org.opencontainers.image.revision"}}')
+
+                    if [[ "$revision" != "$GITHUB_SHA" ]]; then
+                      echo "Image source revision mismatch"
+                      exit 1
+                    fi
+
+                    case "$target" in
+                      php)
+                        echo "PHP_IMAGE=$reference" >> "$GITHUB_ENV"
+                        echo "php_image=$reference" >> "$GITHUB_OUTPUT"
+                        ;;
+                      webserver)
+                        echo "WEBSERVER_IMAGE=$reference" >> "$GITHUB_ENV"
+                        echo "webserver_image=$reference" >> "$GITHUB_OUTPUT"
+                        ;;
+                    esac
+
+                    echo "Verified: $reference"
+                  done
+
+            - name: Verify published PHP image
+              shell: bash
+              env:
+                  CHECK_HORIZON: ${{ inputs.check_horizon }}
+                  CHECK_MJML: ${{ inputs.check_mjml }}
+                  REQUIRED_PHP_EXTENSIONS: ${{ inputs.required_php_extensions }}
+              run: |
+                  docker run --rm \
+                    -e CHECK_HORIZON="$CHECK_HORIZON" \
+                    -e CHECK_MJML="$CHECK_MJML" \
+                    -e REQUIRED_PHP_EXTENSIONS="$REQUIRED_PHP_EXTENSIONS" \
+                    --entrypoint sh \
+                    "$PHP_IMAGE" \
+                    -ec '
+                      php -v
+
+                      test -f vendor/autoload.php
+                      test -f bootstrap/cache/packages.php
+                      test -f public/build/manifest.json
+                      test -L public/storage
+                      test ! -e .env
+
+                      command -v runuser
+
+                      for tool in composer npm; do
+                        if command -v "$tool" >/dev/null 2>&1; then
+                          echo "ERROR: Unexpected runtime tool: $tool"
+                          exit 1
+                        fi
+                      done
+
+                      if [ "$CHECK_MJML" = "true" ]; then
+                        echo "Checking Node.js and MJML runtime..."
+                        command -v node
+                        runuser -u www-data -- node --version
+                        test -f node_modules/mjml/package.json
+                        runuser -u www-data -- test -r node_modules/mjml/package.json
+                      fi
+
+                      echo "Checking directory permissions..."
+                      for directory in \
+                        bootstrap/cache \
+                        storage/app/public \
+                        storage/framework/cache/data \
+                        storage/framework/sessions \
+                        storage/framework/views \
+                        storage/logs
+                      do
+                        runuser -u www-data -- test -w "$directory"
+                      done
+
+                      echo "Checking application code permissions..."
+                      for directory in app config routes vendor public; do
+                        if runuser -u www-data -- test -w "$directory"; then
+                          echo "ERROR: Application directory is writable: $directory"
+                          exit 1
+                        fi
+                      done
+
+                      echo "Checking PHP extensions..."
+                      php -r '\''
+                          $raw = getenv("REQUIRED_PHP_EXTENSIONS") ?: "";
+                          $exts = array_filter(array_map("trim", explode(",", $raw)));
+                          foreach ($exts as $ext) {
+                              if (!extension_loaded($ext)) {
+                                  fwrite(STDERR, "Missing extension: $ext\n");
+                                  exit(1);
+                              }
+                          }
+                          echo "PHP extensions verified.\n";
+                      '\''
+
+                      if [ "$CHECK_HORIZON" = "true" ]; then
+                        echo "Checking Horizon runtime requirements..."
+                        php -r '\''
+                            require "vendor/autoload.php";
+                            if (!class_exists(\Laravel\Horizon\Horizon::class)) {
+                                fwrite(STDERR, "Horizon package is missing.\n");
+                                exit(1);
+                            }
+                        '\''
+                        for asset in app.js app.css styles.css styles-dark.css; do
+                          test -s "vendor/laravel/horizon/dist/$asset"
+                          runuser -u www-data -- test -r "vendor/laravel/horizon/dist/$asset"
+                        done
+                        test -f config/horizon.php
+                        test -f app/Providers/HorizonServiceProvider.php
+                      fi
+
+                      php-fpm -t
+                      echo "PHP image validation passed."
+                    '
+
+            - name: Verify published Nginx image
+              shell: bash
+              run: |
+                  docker run --rm \
+                    --entrypoint sh \
+                    "$WEBSERVER_IMAGE" \
+                    -ec '
+                      test -f /var/www/html/public/index.php
+                      test -f /var/www/html/public/build/manifest.json
+                      test -L /var/www/html/public/storage
+                      test ! -e /var/www/html/.env
+                      echo "Nginx image validation passed."
+                    '
+
+            - name: Verify matching frontend assets
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  php_hash=$(docker run --rm \
+                    --entrypoint sha256sum \
+                    "$PHP_IMAGE" \
+                    /var/www/html/public/build/manifest.json \
+                    | awk '{print $1}')
+
+                  nginx_hash=$(docker run --rm \
+                    --entrypoint sha256sum \
+                    "$WEBSERVER_IMAGE" \
+                    /var/www/html/public/build/manifest.json \
+                    | awk '{print $1}')
+
+                  echo "PHP manifest:   $php_hash"
+                  echo "Nginx manifest: $nginx_hash"
+
+                  if [[ "$php_hash" != "$nginx_hash" ]]; then
+                    echo "ERROR: Frontend asset manifests do not match"
+                    exit 1
+                  fi
+
+                  echo "Asset consistency validation passed."
+
+            - name: Generate release manifest
+              id: manifest
+              shell: bash
+              env:
+                  ENABLE_BACKGROUND: ${{ inputs.enable_background }}
+                  QUEUE_VAR: ${{ inputs.queue_connection_var }}
+                  ARTIFACT_NAME: ${{ inputs.artifact_name_prefix }}-${{ github.sha }}
+              run: |
+                  set -euo pipefail
+
+                  mkdir -p release-output
+
+                  {
+                    echo "# Verified container release"
+                    echo "# Repository: ${GITHUB_REPOSITORY}"
+                    echo "# GitHub Actions run: ${GITHUB_RUN_ID}"
+                    echo "# Created: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                    echo ""
+                    echo "RELEASE_COMMIT=${GITHUB_SHA}"
+                    echo "PHP_IMAGE=${PHP_IMAGE}"
+                    echo "WEBSERVER_IMAGE=${WEBSERVER_IMAGE}"
+                    if [[ "$ENABLE_BACKGROUND" == "true" ]]; then
+                      echo "COMPOSE_PROFILES=background"
+                      echo "${QUEUE_VAR}=redis"
+                      echo "RELEASE_BACKGROUND_ENABLED=true"
+                    else
+                      echo "${QUEUE_VAR}=sync"
+                      echo "RELEASE_BACKGROUND_ENABLED=false"
+                    fi
+                  } > release-output/release.env
+
+                  cat release-output/release.env
+                  echo "artifact_name=${ARTIFACT_NAME}" >> "$GITHUB_OUTPUT"
+
+            - name: Upload release manifest
+              uses: actions/upload-artifact@v6
+              with:
+                  name: ${{ steps.manifest.outputs.artifact_name }}
+                  path: release-output/release.env
+                  if-no-files-found: error
+                  retention-days: 90
+
+            - name: Write image release summary
+              shell: bash
+              run: |
+                  {
+                    echo "## Verified container release (${GITHUB_REPOSITORY})"
+                    echo ""
+                    echo "- Commit: ${GITHUB_SHA}"
+                    echo "- PHP validation: Passed"
+                    echo "- Nginx validation: Passed"
+                    echo "- Asset consistency: Passed"
+                    echo ""
+                    echo '```ini'
+                    cat release-output/release.env
+                    echo '```'
+                  } >> "$GITHUB_STEP_SUMMARY"

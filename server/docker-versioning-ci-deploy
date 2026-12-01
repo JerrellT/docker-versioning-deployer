@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+
+# Root-owned CI deployment wrapper for docker-versioning-deployer.
+# Install to /usr/local/sbin/docker-versioning-ci-deploy (chown root:root, chmod 0750).
+#
+# Example scoped sudoers entry (/etc/sudoers.d/<app>-deploy):
+#   my-app-deploy ALL=(root) NOPASSWD: /usr/local/sbin/docker-versioning-ci-deploy /opt/my-app/staging
+#
+# Usage (manifest piped via stdin):
+#   sudo -n /usr/local/sbin/docker-versioning-ci-deploy /opt/my-app/staging < release.env
+
+set -Eeuo pipefail
+
+fail() {
+    printf 'ERROR: %s\n' "$*" >&2
+    exit 1
+}
+
+[[ "$#" -eq 1 ]] || fail "Usage: $0 <absolute-deploy-dir>"
+
+TARGET_DIR="$1"
+
+[[ "$TARGET_DIR" == /* ]] || fail "Deployment directory must be an absolute path."
+[[ "$TARGET_DIR" != *".."* ]] || fail "Deployment directory must not contain '..'."
+[[ -d "$TARGET_DIR" ]] || fail "Deployment directory does not exist: $TARGET_DIR"
+
+DEPLOY_DIR="$(cd -- "$TARGET_DIR" && pwd -P)"
+DEPLOY_SCRIPT="$DEPLOY_DIR/deploy.sh"
+RELEASES_DIR="$DEPLOY_DIR/releases"
+
+[[ -x "$DEPLOY_SCRIPT" ]] || fail "Missing executable deploy.sh in $DEPLOY_DIR"
+[[ -f "$DEPLOY_DIR/deployment.env" ]] || fail "Missing deployment.env in $DEPLOY_DIR"
+
+mkdir -p "$RELEASES_DIR"
+
+TEMP_IN="$(mktemp "$DEPLOY_DIR/.ci-manifest.XXXXXX")"
+trap 'rm -f -- "$TEMP_IN"' EXIT
+
+# Cap manifest size to 16 KiB to prevent unbounded stdin writes.
+head -c 16385 > "$TEMP_IN"
+BYTE_COUNT="$(wc -c < "$TEMP_IN")"
+(( BYTE_COUNT > 0 )) || fail "Empty release manifest received on stdin."
+(( BYTE_COUNT <= 16384 )) || fail "Release manifest exceeds maximum allowed size (16 KiB)."
+
+COMMIT_SHA="$(awk -F= '/^RELEASE_COMMIT=/ { print $2; exit }' "$TEMP_IN" | tr -d '\r')"
+[[ "$COMMIT_SHA" =~ ^[a-f0-9]{40}$ ]] \
+    || fail "Invalid or missing RELEASE_COMMIT in manifest."
+
+SHORT_SHA="${COMMIT_SHA:0:7}"
+MANIFEST_DEST="$RELEASES_DIR/${SHORT_SHA}.env"
+
+if [[ -f "$MANIFEST_DEST" ]]; then
+    if ! cmp -s -- "$TEMP_IN" "$MANIFEST_DEST"; then
+        MANIFEST_DEST="$RELEASES_DIR/${SHORT_SHA}-$(date -u +%Y%m%dT%H%M%SZ).env"
+    fi
+fi
+
+if [[ ! -f "$MANIFEST_DEST" ]]; then
+    install -m 640 "$TEMP_IN" "$MANIFEST_DEST"
+fi
+
+exec "$DEPLOY_SCRIPT" "$MANIFEST_DEST"

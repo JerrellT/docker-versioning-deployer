@@ -1,0 +1,138 @@
+name: Reusable SSH Deploy (docker-versioning-deployer)
+
+on:
+    workflow_call:
+        inputs:
+            environment:
+                description: 'GitHub Actions environment name (e.g. staging, production)'
+                type: string
+                required: true
+            artifact_name:
+                description: 'Uploaded release.env artifact name'
+                type: string
+                required: true
+            expected_deploy_user:
+                description: 'Expected restricted SSH account username on the target host'
+                type: string
+                required: true
+            deploy_command:
+                description: 'Remote command invoked via sudo -n (e.g. /usr/local/sbin/docker-versioning-ci-deploy /opt/my-app/staging)'
+                type: string
+                required: true
+            healthcheck_url:
+                description: 'Optional public HTTPS healthcheck URL to verify after activation'
+                type: string
+                default: ''
+        secrets:
+            VPS_HOST:
+                required: true
+            VPS_USER:
+                required: true
+            VPS_SSH_KEY:
+                required: true
+            SSH_KNOWN_HOSTS:
+                required: true
+
+permissions:
+    contents: read
+    actions: read
+
+jobs:
+    deploy:
+        name: Deploy (${{ inputs.environment }})
+        runs-on: ubuntu-24.04
+        timeout-minutes: 20
+        environment: ${{ inputs.environment }}
+
+        env:
+            DEPLOY_HOST: ${{ secrets.VPS_HOST }}
+            DEPLOY_USER: ${{ secrets.VPS_USER }}
+            EXPECTED_DEPLOY_USER: ${{ inputs.expected_deploy_user }}
+            DEPLOY_COMMAND: ${{ inputs.deploy_command }}
+            HEALTHCHECK_URL: ${{ inputs.healthcheck_url }}
+
+        steps:
+            - name: Download verified release manifest
+              uses: actions/download-artifact@v6
+              with:
+                  name: ${{ inputs.artifact_name }}
+                  path: release-output
+
+            - name: Verify manifest matches this commit
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  test -f release-output/release.env
+                  grep -Fxq "RELEASE_COMMIT=${GITHUB_SHA}" release-output/release.env
+                  grep -Eq '^PHP_IMAGE=ghcr\.io/.+@sha256:[0-9a-f]{64}$' release-output/release.env
+                  grep -Eq '^WEBSERVER_IMAGE=ghcr\.io/.+@sha256:[0-9a-f]{64}$' release-output/release.env
+
+            - name: Configure deployment SSH
+              shell: bash
+              env:
+                  SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_KEY }}
+                  SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+              run: |
+                  set -euo pipefail
+                  test -n "$DEPLOY_HOST" && test -n "$DEPLOY_USER"
+                  test -n "$SSH_PRIVATE_KEY" && test -n "$SSH_KNOWN_HOSTS"
+
+                  install -d -m 700 ~/.ssh
+                  printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+                  chmod 600 ~/.ssh/id_ed25519
+                  printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+                  chmod 600 ~/.ssh/known_hosts
+                  ssh-keygen -y -f ~/.ssh/id_ed25519 >/dev/null
+
+            - name: Verify remote SSH access
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  ssh -T \
+                    -i ~/.ssh/id_ed25519 \
+                    -o BatchMode=yes \
+                    -o IdentitiesOnly=yes \
+                    -o StrictHostKeyChecking=yes \
+                    -o ConnectTimeout=15 \
+                    "${DEPLOY_USER}@${DEPLOY_HOST}" \
+                    'whoami; sudo -n -l'
+
+            - name: Confirm restricted deployment account
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  ssh -T \
+                    -i ~/.ssh/id_ed25519 \
+                    -o BatchMode=yes \
+                    -o IdentitiesOnly=yes \
+                    -o StrictHostKeyChecking=yes \
+                    -o ConnectTimeout=15 \
+                    "${DEPLOY_USER}@${DEPLOY_HOST}" \
+                    "test \"\$(id -un)\" = \"${EXPECTED_DEPLOY_USER}\" && ! id -nG | grep -Eq '(^| )(docker|sudo)( |$)'"
+
+            - name: Activate release
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  ssh -T \
+                    -i ~/.ssh/id_ed25519 \
+                    -o BatchMode=yes \
+                    -o IdentitiesOnly=yes \
+                    -o StrictHostKeyChecking=yes \
+                    -o ConnectTimeout=15 \
+                    "${DEPLOY_USER}@${DEPLOY_HOST}" \
+                    "sudo -n ${DEPLOY_COMMAND}" \
+                    < release-output/release.env
+
+            - name: Verify public endpoint
+              shell: bash
+              run: |
+                  set -euo pipefail
+                  if [[ -z "$HEALTHCHECK_URL" ]]; then
+                    echo "healthcheck_url is not configured; skipping external HTTPS check."
+                    exit 0
+                  fi
+                  curl --fail --silent --show-error \
+                    --retry 5 --retry-delay 3 \
+                    --max-time 15 \
+                    "$HEALTHCHECK_URL"

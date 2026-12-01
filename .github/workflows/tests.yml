@@ -1,0 +1,34 @@
+name: Deployer CI
+
+on:
+    push:
+        branches:
+            - main
+    pull_request:
+
+permissions:
+    contents: read
+
+jobs:
+    behavioral-tests:
+        name: Behavioral Test Suite
+        runs-on: ubuntu-24.04
+        timeout-minutes: 10
+
+        steps:
+            - name: Checkout repository
+              uses: actions/checkout@v6
+              with:
+                  persist-credentials: false
+
+            - name: Run ShellCheck
+              run: |
+                  shellcheck -x \
+                    runner/*.sh \
+                    runner/lib/common.sh \
+                    presets/laravel-horizon/hooks/*.sh \
+                    server/docker-versioning-ci-deploy \
+                    server/init-env.sh
+
+            - name: Run behavioral test suite
+              run: ./tests/behavioral-test.sh

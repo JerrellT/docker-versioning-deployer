@@ -1,0 +1,104 @@
+name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}
+
+services:
+    php:
+        image: ${PHP_IMAGE:?PHP_IMAGE is required}
+        restart: unless-stopped
+        working_dir: /var/www/html
+        volumes:
+            - ./shared/storage:/var/www/html/storage
+            - ./shared/.env:/var/www/html/.env:ro
+        tmpfs:
+            - /var/www/html/storage/framework/views:uid=1000,gid=1000,mode=0770
+        networks:
+            - internal
+        security_opt:
+            - no-new-privileges:true
+        healthcheck:
+            test:
+                - CMD
+                - php
+                - -r
+                - "exit(@fsockopen('127.0.0.1', 9000) ? 0 : 1);"
+            interval: 10s
+            timeout: 5s
+            retries: 5
+            start_period: 60s
+        environment:
+            QUEUE_CONNECTION: ${RELEASE_QUEUE_CONNECTION:-sync}
+        stop_signal: SIGQUIT
+        stop_grace_period: 120s
+
+    webserver:
+        image: ${WEBSERVER_IMAGE:?WEBSERVER_IMAGE is required}
+        restart: unless-stopped
+        volumes:
+            - ./shared/storage/app/public:/var/www/html/storage/app/public:ro
+        depends_on:
+            php:
+                condition: service_healthy
+        networks:
+            - internal
+        security_opt:
+            - no-new-privileges:true
+        ports:
+            - "${HTTP_BIND_ADDRESS:-127.0.0.1}:${HTTP_PORT:?HTTP_PORT is required}:80"
+        stop_signal: SIGQUIT
+        stop_grace_period: 120s
+
+    horizon:
+        image: ${PHP_IMAGE:?PHP_IMAGE is required}
+        restart: unless-stopped
+        profiles:
+            - background
+        working_dir: /var/www/html
+        user: "1000:1000"
+        init: true
+        command: ["php", "artisan", "horizon"]
+        stop_signal: SIGTERM
+        stop_grace_period: 120s
+        volumes:
+            - ./shared/storage:/var/www/html/storage
+            - ./shared/.env:/var/www/html/.env:ro
+        tmpfs:
+            - /var/www/html/storage/framework/views:uid=1000,gid=1000,mode=0770
+        networks:
+            - internal
+        security_opt:
+            - no-new-privileges:true
+        healthcheck:
+            test: ["CMD", "php", "artisan", "horizon:status"]
+            interval: 30s
+            timeout: 10s
+            retries: 3
+            start_period: 30s
+        environment:
+            QUEUE_CONNECTION: ${RELEASE_QUEUE_CONNECTION:-sync}
+
+    scheduler:
+        image: ${PHP_IMAGE:?PHP_IMAGE is required}
+        restart: unless-stopped
+        profiles:
+            - background
+        working_dir: /var/www/html
+        user: "1000:1000"
+        init: true
+        command: ["php", "artisan", "schedule:work"]
+        stop_signal: SIGTERM
+        stop_grace_period: 120s
+        volumes:
+            - ./shared/storage:/var/www/html/storage
+            - ./shared/.env:/var/www/html/.env:ro
+        tmpfs:
+            - /var/www/html/storage/framework/views:uid=1000,gid=1000,mode=0770
+        networks:
+            - internal
+        security_opt:
+            - no-new-privileges:true
+        environment:
+            QUEUE_CONNECTION: ${RELEASE_QUEUE_CONNECTION:-sync}
+
+networks:
+    internal:
+        name: ${DEPLOYMENT_NAME:?DEPLOYMENT_NAME is required}_internal
+        external: true
